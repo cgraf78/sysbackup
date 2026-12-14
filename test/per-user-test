@@ -18,6 +18,7 @@ GETENT
 cat >"$T/bin/restic" <<'RESTIC'
 #!/bin/bash
 [[ $HOME == "$TEST_HOME" ]] || exit 4
+[[ ${TEST_EXPECT_RESTIC:-$0} == "$0" ]] || exit 4
 if [[ -n ${TEST_SCENARIO:-} ]]; then
   command=$1 repo= run_tag= no_cache=
   while (($# > 1)); do
@@ -150,6 +151,28 @@ check 'fake Restic ran the full sequence' test \
   "$(tr '\n' ' ' <"$TEST_CALLS")" = 'snapshots backup forget prune '
 check 'caller HOME is not used' test ! -e "$HOME/.local/state/sysbackup/last-success"
 
+alternateRestic="$T/managed restic"
+cp "$T/bin/restic" "$alternateRestic"
+: >"$TEST_CALLS"
+TEST_EXPECT_RESTIC=$alternateRestic bash "$T/bin/sysbackup" backup --restic "$alternateRestic" >"$T/out" 2>&1
+rc=$?
+check 'explicit Restic pathname with a space works' test "$rc" -eq 0
+check 'every backup operation uses the explicit Restic executable' test \
+  "$(tr '\n' ' ' <"$TEST_CALLS")" = 'snapshots backup forget prune '
+
+explicitMarker=$TEST_HOME/.local/state/sysbackup/last-success
+oldMarker=$(stat -c '%i:%y:%s' "$explicitMarker")
+touch "$T/unexecutable"
+for invalidRestic in "$T/missing" "$T/unexecutable" "$T" 'restic' ''; do
+  : >"$TEST_CALLS"
+  bash "$T/bin/sysbackup" backup --restic "$invalidRestic" >"$T/out" 2>&1
+  rc=$?
+  check "invalid explicit Restic [$invalidRestic] does not fall back to PATH" \
+    test "$rc:$(cat "$TEST_CALLS")" = '1:'
+  check "invalid explicit Restic [$invalidRestic] preserves the backup marker" \
+    test "$(stat -c '%i:%y:%s' "$explicitMarker")" = "$oldMarker"
+done
+
 export TEST_HOME=$T/home-b
 : >"$TEST_CALLS"
 bash "$repoDir/bin/sysbackup" backup >"$T/out" 2>&1
@@ -203,7 +226,7 @@ retry_case() {
   oldStamp=$(stat -c %Y "$retryMarker")
   rm -f "$TEST_RUN_TAG" "$TEST_RUN_TAG.retried"
   : >"$TEST_CALLS"
-  TEST_SCENARIO=$scenario bash "$repoDir/bin/sysbackup" backup >"$T/out" 2>&1
+  TEST_SCENARIO=$scenario bash "$repoDir/bin/sysbackup" backup "${@:4}" >"$T/out" 2>&1
   rc=$?
   check "$scenario returns the expected status" test "$rc" -eq "$expectedStatus"
   check "$scenario uses the expected calls" test "$(paste -sd' ' "$TEST_CALLS")" = "$expectedCalls"
@@ -226,6 +249,8 @@ REPO="$TEST_HOME/remote"
 BACKUP_RETRY_DELAY=1
 CONF
 retry_case retry 0 "$localCalls $remoteBackup $probe $retry $retention"
+TEST_EXPECT_RESTIC=$alternateRestic retry_case retry 0 "$localCalls $remoteBackup $probe $retry $retention" \
+  --restic "$alternateRestic"
 retry_case retry_after_diagnostic 0 "$localCalls $remoteBackup $probe $retry $retention"
 retry_case committed 0 "$localCalls $remoteBackup $probe $retention"
 retry_case committed_on_retry 0 "$localCalls $remoteBackup $probe $retry $probe $retention"

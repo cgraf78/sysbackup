@@ -6,15 +6,17 @@
 [![Platform](https://img.shields.io/badge/platform-Linux-lightgrey)](#requirements)
 
 `sysbackup` runs [Restic](https://restic.net/) against each repository in the
-effective user's configuration. A successful `backup` first finds a tagged parent
-snapshot, then runs `restic backup`, `forget`, and `prune` for each repository.
+effective user's configuration. A successful `backup` first finds the newest
+`sysbackup` snapshot for the backup's host, then runs `restic backup`, `forget`,
+and `prune` for each repository. The parent lookup includes snapshots from
+earlier source path sets.
 
 ## Requirements
 
 Linux, Bash 4 or newer, a Restic version supporting `snapshots --json`
-(including 0.18.x and 0.19.x), jq, GNU coreutils, util-linux `flock`, and
-`getent`. Backups run with the invoking user's permissions; backing up system
-files typically requires scheduling the command as root.
+(including 0.18.x and 0.19.x), jq, GNU coreutils (including `date`), util-linux
+`flock`, and `getent`. Backups run with the invoking user's permissions; backing
+up system files typically requires scheduling the command as root.
 
 ## Install and configure
 
@@ -55,6 +57,12 @@ The `examples/` files are templates; keep machine-specific copies out of Git.
 `stats`, `snapshots`, `prune`, and `unlock` process all of them unless `-r` is
 given. `mount` requires `-r` and uses a private directory in the account's
 state tree.
+
+Commands resolve Restic through `PATH` by default. To require a specific
+installation, pass its full executable path, for example
+`sysbackup backup --restic /path/to/restic`. If that executable is unavailable,
+the command fails.
+
 A backup applies Restic retention with
 `forget --keep-within-daily 0y1m0d0h --tag sysbackup --group-by host`, then
 prunes. Review that policy before scheduling it, and never run `unlock` while

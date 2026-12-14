@@ -45,6 +45,7 @@ print_usage() {
   echo "Options:"
   echo "    -h            Displays this help"
   echo "    -r <repo>     Uses the specified repo"
+  echo "    --restic <absolute-path>  Uses the specified Restic executable"
   echo ""
   echo "Examples:"
   echo "    $0 backup"
@@ -106,6 +107,39 @@ select_repo_config() {
   done
 }
 
+# newest_parent - Select the newest instant from Restic's per-path results.
+# Restic emits RFC3339 timestamps with offsets and fractional seconds. Keep
+# seconds and nanoseconds separate to avoid string ordering and rounding.
+newest_parent() {
+  local candidates id timestamp instant seconds nanos
+  local newestId='' newestSeconds=0 newestNanos=0
+  candidates=$(jq -rs '
+    if length != 1 or (.[0] | type != "array") then
+      error("expected one snapshot list")
+    else
+      .[0][] |
+      if (.id | type == "string" and length == 64 and test("^[a-f0-9]{64}$")) and
+         (.time | type == "string" and test("\\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})\\z"))
+      then [.id, .time] | @tsv
+      else error("invalid snapshot ID or timestamp")
+      end
+    end
+  ') || return 1
+
+  while IFS=$'\t' read -r id timestamp && [ -n "$id" ]; do
+    instant=$(date -u -d "$timestamp" '+%s %N') || return 1
+    seconds=${instant% *}
+    nanos=$((10#${instant##* }))
+    if [ -z "$newestId" ] || ((seconds > newestSeconds ||
+      (seconds == newestSeconds && nanos > newestNanos))); then
+      newestId=$id
+      newestSeconds=$seconds
+      newestNanos=$nanos
+    fi
+  done <<<"$candidates"
+  printf '%s\n' "$newestId"
+}
+
 # Retry one fatal backup failure on an opted-in repository. Restic exit 1
 # includes exhausted transport retries as well as other fatal errors. Check
 # the per-run tag before writing again, since the server may have saved the
@@ -118,7 +152,7 @@ backup_with_retry() {
 
   while true; do
     status=0
-    restic backup --json --quiet --tag "$runTag" "$@" 2>"$backupErrors" || status=$?
+    "$resticBin" backup --json --quiet --tag "$runTag" "$@" 2>"$backupErrors" || status=$?
     cat -- "$backupErrors" >&2 || error "Cannot read backup log"
     [ "$status" -ne 0 ] || break
     [ "$status" -eq 1 ] || return "$status"
@@ -146,7 +180,7 @@ backup_with_retry() {
     # Some Restic versions can omit unreadable snapshots while still exiting
     # zero. Require an uncached listing with no diagnostics before deciding.
     status=0
-    snapshots=$(restic snapshots "${options[@]}" --no-cache --json \
+    snapshots=$("$resticBin" snapshots "${options[@]}" --no-cache --json \
       --tag "sysbackup,$runTag" 2>"$backupErrors") || status=$?
     if [ -s "$backupErrors" ]; then
       cat -- "$backupErrors" >&2
@@ -275,6 +309,7 @@ else
 fi
 
 # Parse options
+resticBin=restic
 while [ $# -gt 0 ]; do
   case "$1" in
     -r)
@@ -286,12 +321,20 @@ while [ $# -gt 0 ]; do
         error "No repo specified"
       fi
       ;;
+    --restic)
+      resticBin=${2:-}
+      if [[ "$resticBin" != /* || ! -f "$resticBin" || ! -x "$resticBin" ]]; then
+        error "--restic requires an absolute path to an executable file: $resticBin"
+      fi
+      shift 2
+      ;;
     *)
       print_usage
       error "Unknown option"
       ;;
   esac
 done
+readonly resticBin
 
 # Validate params
 if [ "$command" = mount ]; then
@@ -408,10 +451,16 @@ for repoIndex in "${!repos[@]}"; do
     # repo's --parent snapshot ID is never passed to another repo.
     backupOpts=("--cleanup-cache")
 
-    # Restic returns JSON snapshots newest first, including when --latest 1
-    # yields one snapshot from each host/path group.
-    snapshotJson=$(restic snapshots "${options[@]}" --json --latest 1 --tag sysbackup) || error "Snapshot lookup failed"
-    parentSnapshot=$(jq -er 'if type == "array" and all(.[]; .id | type == "string") then (.[0].id // "") else error("invalid snapshot data") end' <<<"$snapshotJson") || error "Invalid snapshot data"
+    # Restic backs up as RESTIC_HOST when exported, or the kernel hostname.
+    # Search the same host's tagged snapshots across all historical path sets.
+    backupHost=$(printenv RESTIC_HOST) || backupHost=
+    if [ -z "$backupHost" ]; then
+      IFS= read -r backupHost </proc/sys/kernel/hostname || error "Cannot read backup hostname"
+    fi
+    [ -n "$backupHost" ] || error "Missing backup hostname"
+    snapshotJson=$("$resticBin" snapshots "${options[@]}" --json --latest 1 --tag sysbackup --host "$backupHost") ||
+      error "Snapshot lookup failed"
+    parentSnapshot=$(newest_parent <<<"$snapshotJson") || error "Invalid parent snapshot data"
     if [ -n "$parentSnapshot" ]; then
       backupOpts+=("--parent")
       backupOpts+=("$parentSnapshot")
@@ -421,43 +470,43 @@ for repoIndex in "${!repos[@]}"; do
     if [ -n "${BACKUP_RETRY_DELAY:-}" ]; then
       backup_with_retry "${backupArgs[@]}"
     else
-      restic backup "${backupArgs[@]}"
+      "$resticBin" backup "${backupArgs[@]}"
     fi
-    restic forget "${options[@]}" --keep-within-daily 0y1m0d0h --tag sysbackup --group-by host
-    restic prune "${options[@]}"
+    "$resticBin" forget "${options[@]}" --keep-within-daily 0y1m0d0h --tag sysbackup --group-by host
+    "$resticBin" prune "${options[@]}"
 
     # Perform init
   elif [ "$command" = init ]; then
     echo "Initializing repository $((repoIndex + 1))/${#repos[@]}..."
-    restic init "${options[@]}"
+    "$resticBin" init "${options[@]}"
 
     # Perform unlock
   elif [ "$command" = unlock ]; then
     echo "Unlocking repository $((repoIndex + 1))/${#repos[@]}..."
-    restic unlock "${options[@]}"
+    "$resticBin" unlock "${options[@]}"
 
     # Perform mount
   elif [ "$command" = mount ]; then
     mountDir=$(mktemp -d "$stateDir/mount.XXXXXXXX")
     echo "Mounting repository at $mountDir"
-    restic mount "${options[@]}" "$mountDir"
+    "$resticBin" mount "${options[@]}" "$mountDir"
     rmdir -- "$mountDir"
     mountDir=
 
   # Perform prune
   elif [ "$command" = prune ]; then
     echo "Pruning repository $((repoIndex + 1))/${#repos[@]}..."
-    restic prune "${options[@]}"
+    "$resticBin" prune "${options[@]}"
 
   # Perform stats
   elif [ "$command" = stats ]; then
     echo "Repository stats $((repoIndex + 1))/${#repos[@]}..."
-    restic stats "${options[@]}"
+    "$resticBin" stats "${options[@]}"
 
   # Perform snapshots
   elif [ "$command" = snapshots ]; then
     echo "Repository snapshots $((repoIndex + 1))/${#repos[@]}..."
-    restic snapshots "${options[@]}"
+    "$resticBin" snapshots "${options[@]}"
   fi
 done
 
