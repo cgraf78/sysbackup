@@ -12,7 +12,7 @@
 # The fake restic logs each call as "<subcommand>:<repo>" in $CALLS, fails
 # when that string equals $FAIL, sleeps $SLEEP seconds in `backup`, and logs
 # each backup's --parent values as "<repo>:<ids>" in $PARENTS. `snapshots`
-# lists the ID in $PARENT_<repo>, when set, as JSON.
+# returns the JSON in $SNAPSHOTS_<repo>, or an empty list by default.
 
 set -u
 
@@ -85,26 +85,22 @@ declare -r fakeBin=/var/lib/sysbackup-test-bin
 mkdir "$fakeBin"
 cat >"$fakeBin/restic" <<'EOF'
 #!/bin/bash
-sub=$1 repo= parents=
+sub=$1 repo= parents= snapshotHost=
 printf '%s\n' "$@" >"$ARGS"
 while [ $# -gt 0 ]; do
   [ "$1" = -r ] && repo=$2
   [ "$1" = --parent ] && parents="$parents${parents:+,}$2"
+  [ "$1" = --host ] && snapshotHost=$2
   shift
 done
 echo "$sub:$repo" >>"$CALLS"
 if [ "$sub" = snapshots ]; then
-  var="PARENT_$repo"
-  older="OLDER_$repo"
-  if [ -n "${!var:-}" ]; then
-    if [ -n "${!older:-}" ]; then
-      printf '[{"id":"%s"},{"id":"%s"}]\n' "${!var}" "${!older}"
-    else
-      printf '[{"id":"%s"}]\n' "${!var}"
-    fi
-  else
-    echo '[]'
+  if [ -n "${EXPECT_SNAPSHOT_HOST:-}" ] && [ "$snapshotHost" != "$EXPECT_SNAPSHOT_HOST" ]; then
+    echo "Snapshot lookup used an unexpected host" >&2
+    exit 4
   fi
+  var="SNAPSHOTS_$repo"
+  printf '%s\n' "${!var-[]}"
 fi
 if [ "$sub" = backup ]; then
   echo "$repo:${parents:-none}" >>"$PARENTS"

@@ -16,25 +16,71 @@
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
 parents() { tr '\n' ' ' <"$PARENTS"; }
+snapshot() { printf '{"id":"%s","time":"%s"}' "$1" "$2"; }
+
+printf -v firstId '%064d' 1
+printf -v secondId '%064d' 2
+old=$(snapshot "$firstId" '2026-11-16T00:30:03.123456789-06:00')
+new=$(snapshot "$secondId" '2026-12-14T00:30:03.123456789-06:00')
 
 reset
-PARENT_r0=aaaa1111 PARENT_r1=bbbb2222 run "" backup
-check "each repo gets its own parent" [ "$(parents)" = "r0:aaaa1111 r1:bbbb2222 " ]
+SNAPSHOTS_r0="[$old]" SNAPSHOTS_r1="[$new]" run "" backup
+check "each repo gets its own parent" [ "$(parents)" = "r0:$firstId r1:$secondId " ]
 
 reset
-PARENT_r0=aaaa1111 OLDER_r0=cccc3333 run "" backup
-check "newest JSON snapshot is selected" [ "$(parents)" = "r0:aaaa1111 r1:none " ]
+SNAPSHOTS_r0="[$old,$new]" run "" backup
+check "newest parent wins when an older path group is first" [ "$(parents)" = "r0:$secondId r1:none " ]
 
 reset
-PARENT_r0=aaaa1111 run "" backup
-check "a repo without snapshots gets no parent" [ "$(parents)" = "r0:aaaa1111 r1:none " ]
+SNAPSHOTS_r0="[$new,$old]" run "" backup
+check "newest parent still wins when it is first" [ "$(parents)" = "r0:$secondId r1:none " ]
 
 reset
-PARENT_r1=bbbb2222 run "" backup
-check "only the repo with snapshots gets a parent" [ "$(parents)" = "r0:none r1:bbbb2222 " ]
+oldOffset=$(snapshot "$firstId" '2026-12-14T03:00:00+01:00')
+newOffset=$(snapshot "$secondId" '2026-12-14T00:15:00-06:00')
+SNAPSHOTS_r0="[$oldOffset,$newOffset]" run "" backup
+check "parent order accounts for different UTC offsets" [ "$(parents)" = "r0:$secondId r1:none " ]
+
+reset
+oldFraction=$(snapshot "$firstId" '2026-12-14T12:00:00.123456781Z')
+newFraction=$(snapshot "$secondId" '2026-12-14T12:00:00.123456782Z')
+SNAPSHOTS_r0="[$oldFraction,$newFraction]" run "" backup
+check "parent order preserves nanosecond precision" [ "$(parents)" = "r0:$secondId r1:none " ]
+
+reset
+RESTIC_HOST=fixture-host EXPECT_SNAPSHOT_HOST=fixture-host SNAPSHOTS_r0="[$old,$new]" run "" backup
+check "parent lookup uses the configured Restic host" [ "$(parents)" = "r0:$secondId r1:none " ]
+
+reset
+IFS= read -r kernelHost </proc/sys/kernel/hostname
+RESTIC_HOST='' EXPECT_SNAPSHOT_HOST=$kernelHost SNAPSHOTS_r0="[$old]" run "" backup
+check "parent lookup defaults to the backup host" [ "$(parents)" = "r0:$firstId r1:none " ]
+
+reset
+SNAPSHOTS_r0="[$old]" run "" backup
+check "a repo without snapshots gets no parent" [ "$(parents)" = "r0:$firstId r1:none " ]
+
+reset
+SNAPSHOTS_r1="[$new]" run "" backup
+check "only the repo with snapshots gets a parent" [ "$(parents)" = "r0:none r1:$secondId " ]
 
 reset
 run "" backup
 check "no snapshots means no parent" [ "$(parents)" = "r0:none r1:none " ]
+
+invalid_snapshot() {
+  local label=$1 fixture=$2 status
+  reset
+  SNAPSHOTS_r0=$fixture run "" backup
+  status=$?
+  check "$label fails before backup" test "$status:$(cat "$CALLS")" = "1:snapshots:r0"
+  # shellcheck disable=SC2154 # Set by the sourced test harness.
+  check "$label leaves no success marker" test ! -e "$stateDir/last-success"
+}
+
+invalid_snapshot "missing snapshot timestamp" "[{\"id\":\"$firstId\"}]"
+invalid_snapshot "invalid snapshot timestamp" "[$(snapshot "$firstId" '2026-02-30T12:00:00Z')]"
+invalid_snapshot "invalid snapshot ID" "[$(snapshot 'latest' '2026-12-14T12:00:00Z')]"
+invalid_snapshot "multiple snapshot JSON values" "[$old] [$new]"
 
 finish
