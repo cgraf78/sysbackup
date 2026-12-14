@@ -60,6 +60,16 @@ A backup applies Restic retention with
 prunes. Review that policy before scheduling it, and never run `unlock` while
 a Restic operation is active. Configure scheduling and logging separately.
 
+For a remote repository prone to transient failures, set
+`BACKUP_RETRY_DELAY=60` in its repository section. This opts in to one retry
+after a fatal Restic backup error (exit 1), with a wait of 1 to 999 seconds
+before checking for a snapshot tagged with the current run ID. If Restic
+already saved that snapshot, the run continues from retention. A failed
+lookup or a reported source error stops the run. A retry repeats only the
+backup for that repository. Retention and prune still run once after a
+successful backup. During opted-in backups Restic logs in JSON and snapshots
+carry an additional unique run tag.
+
 ## Success marker
 
 When every configured repo backs up, forgets, and prunes successfully,
