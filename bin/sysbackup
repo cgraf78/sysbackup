@@ -111,7 +111,7 @@ select_repo_config() {
 # the per-run tag before writing again, since the server may have saved the
 # snapshot even when Restic failed to receive its response.
 backup_with_retry() {
-  local runId runTag status attempt=1 snapshots count
+  local runId runTag status attempt=1 snapshots count diagnostics
   read -r runId </proc/sys/kernel/random/uuid || error "Cannot generate backup run ID"
   runTag="sysbackup-run-$runId"
   backupErrors=$(mktemp "$stateDir/.backup-stderr.XXXXXX") || error "Cannot create backup log"
@@ -123,15 +123,17 @@ backup_with_retry() {
     [ "$status" -ne 0 ] || break
     [ "$status" -eq 1 ] || return "$status"
 
-    # An archival error can precede a failed snapshot upload. Even if its
-    # tag is then found remotely, that snapshot may be incomplete. Restic
-    # emits machine-readable errors on stderr alongside backend diagnostics.
-    # Require the structured exit record as evidence the log reached its end.
-    if ! jq -eRs '
-      [split("\n")[] | select(test("^\\s*\\{")) | fromjson] |
-      all(.[]; type == "object" and .message_type != "error") and
-      (.[-1] | .message_type == "exit_error" and .code == 1)
-    ' "$backupErrors" >/dev/null; then
+    # Restic also reports skipped top-level sources in plain text. A found
+    # snapshot can count as success only when there were no other diagnostics
+    # alongside the terminal exit record. With a confirmed empty lookup,
+    # backend diagnostics still allow one retry if no source error was reported.
+    if ! diagnostics=$(jq -erRs '
+      [split("\n")[] | select(test("\\S"))] as $lines |
+      [$lines[] | select(test("^\\s*\\{")) | fromjson] |
+      select(all(.[]; type == "object" and .message_type != "error")) |
+      select(.[-1] | .message_type == "exit_error" and .code == 1) |
+      if ($lines | length) == 1 then "exit-only" else "additional" end
+    ' "$backupErrors"); then
       return "$status"
     fi
 
@@ -159,6 +161,7 @@ backup_with_retry() {
     ' <<<"$snapshots") || error "Invalid backup snapshot data"
     case $count in
       1)
+        [ "$diagnostics" = exit-only ] || error "Could not confirm completeness of the saved backup snapshot"
         echo "Confirmed the backup snapshot was saved"
         break
         ;;

@@ -64,11 +64,13 @@ For a remote repository prone to transient failures, set
 `BACKUP_RETRY_DELAY=60` in its repository section. This opts in to one retry
 after a fatal Restic backup error (exit 1), with a wait of 1 to 999 seconds
 before checking for a snapshot tagged with the current run ID. If Restic
-already saved that snapshot, the run continues from retention. A failed
-lookup or a reported source error stops the run. A retry repeats only the
-backup for that repository. Retention and prune still run once after a
-successful backup. During opted-in backups Restic logs in JSON and snapshots
-carry an additional unique run tag.
+already saved that snapshot and emitted only its structured exit record,
+the run continues from retention. Additional diagnostics leave the
+completeness of a saved snapshot uncertain and stop the run. A failed
+lookup or a structured source error also stops the run. A clean empty
+lookup permits one retry of the backup for that repository. Retention
+and prune still run once after a successful backup. During opted-in backups
+snapshots carry an additional unique run tag.
 
 ## Success marker
 
