@@ -65,6 +65,9 @@ exit_handler() {
   if [ -n "${successTmp:-}" ]; then
     rm -f -- "$successTmp" || echo "Warning: could not remove temporary marker" >&2
   fi
+  if [ -n "${backupErrors:-}" ]; then
+    rm -f -- "$backupErrors" || echo "Warning: could not remove temporary backup log" >&2
+  fi
   # Keep the lock pathname: unlinking it lets a waiting process and a new
   # process lock different inodes. Children may also hold the open descriptor.
   exec {lockFd}>&- || true
@@ -83,6 +86,7 @@ clear_repo_config() {
   unset REPO
   unset INCLUDES
   unset EXCLUDES
+  unset BACKUP_RETRY_DELAY
 }
 
 # select_repo_config - Selects the config for the specified repo
@@ -100,6 +104,77 @@ select_repo_config() {
     fi
     i=$((i + 1))
   done
+}
+
+# Retry one fatal backup failure on an opted-in repository. Restic exit 1
+# includes exhausted transport retries as well as other fatal errors. Check
+# the per-run tag before writing again, since the server may have saved the
+# snapshot even when Restic failed to receive its response.
+backup_with_retry() {
+  local runId runTag status attempt=1 snapshots count
+  read -r runId </proc/sys/kernel/random/uuid || error "Cannot generate backup run ID"
+  runTag="sysbackup-run-$runId"
+  backupErrors=$(mktemp "$stateDir/.backup-stderr.XXXXXX") || error "Cannot create backup log"
+
+  while true; do
+    status=0
+    restic backup --json --quiet --tag "$runTag" "$@" 2>"$backupErrors" || status=$?
+    cat -- "$backupErrors" >&2 || error "Cannot read backup log"
+    [ "$status" -ne 0 ] || break
+    [ "$status" -eq 1 ] || return "$status"
+
+    # An archival error can precede a failed snapshot upload. Even if its
+    # tag is then found remotely, that snapshot may be incomplete. Restic
+    # emits machine-readable errors on stderr alongside backend diagnostics.
+    # Require the structured exit record as evidence the log reached its end.
+    if ! jq -eRs '
+      [split("\n")[] | select(test("^\\s*\\{")) | fromjson] |
+      all(.[]; type == "object" and .message_type != "error") and
+      (.[-1] | .message_type == "exit_error" and .code == 1)
+    ' "$backupErrors" >/dev/null; then
+      return "$status"
+    fi
+
+    # Let the backend settle before reconciling the result of the first
+    # attempt. A failing or malformed lookup cannot authorize another write.
+    if [ "$attempt" -eq 1 ]; then
+      echo "Backup failed; checking for a committed snapshot in ${BACKUP_RETRY_DELAY}s..."
+      sleep "$BACKUP_RETRY_DELAY" || return "$status"
+    fi
+    # Some Restic versions can omit unreadable snapshots while still exiting
+    # zero. Require an uncached listing with no diagnostics before deciding.
+    status=0
+    snapshots=$(restic snapshots "${options[@]}" --no-cache --json \
+      --tag "sysbackup,$runTag" 2>"$backupErrors") || status=$?
+    if [ -s "$backupErrors" ]; then
+      cat -- "$backupErrors" >&2
+      error "Could not verify the failed backup's snapshot"
+    fi
+    [ "$status" -eq 0 ] || error "Could not verify the failed backup's snapshot"
+    count=$(jq -ers --arg tag "$runTag" '
+      if length == 1 and (.[0] | type == "array" and all(.[];
+        (.id | type == "string" and test("^[a-f0-9]{64}$")) and
+        (.tags | type == "array" and index("sysbackup") != null and index($tag) != null)
+      )) then .[0] | length else error("invalid backup snapshot data") end
+    ' <<<"$snapshots") || error "Invalid backup snapshot data"
+    case $count in
+      1)
+        echo "Confirmed the backup snapshot was saved"
+        break
+        ;;
+      0)
+        [ "$attempt" -eq 1 ] || return 1
+        echo "Retrying this repository's backup once..."
+        attempt=2
+        ;;
+      *)
+        error "Multiple snapshots matched the backup run ID"
+        ;;
+    esac
+  done
+
+  rm -f -- "$backupErrors" || error "Cannot remove temporary backup log"
+  backupErrors=
 }
 
 ####################################
@@ -234,8 +309,11 @@ cfg_parse "$confFile" || error "Could not parse configuration"
 
 # Load & validate config
 cfg_has global || error "Global section not defined"
-unset INCLUDES EXCLUDES
+unset INCLUDES EXCLUDES BACKUP_RETRY_DELAY
 cfg_apply global || error "Could not apply global configuration"
+if declare -p BACKUP_RETRY_DELAY >/dev/null 2>&1; then
+  error "BACKUP_RETRY_DELAY belongs in a repository section"
+fi
 [ -z "$INCLUDES" ] && error "INCLUDES not defined. Check config file."
 gIncludes=("${INCLUDES[@]}")
 [ -n "$EXCLUDES" ] && gExcludes=("${EXCLUDES[@]/#/--exclude=}")
@@ -247,6 +325,10 @@ while true; do
   cfg_apply "repo$i" || error "Could not apply repo$i configuration"
   if [ -z "$REPO" ]; then
     error "REPO not defined in repo$i. Check config."
+  fi
+  if declare -p BACKUP_RETRY_DELAY >/dev/null 2>&1 &&
+    { [ "${#BACKUP_RETRY_DELAY[@]}" -ne 1 ] || [[ ! "$BACKUP_RETRY_DELAY" =~ ^[1-9][0-9]{0,2}$ ]]; }; then
+    error "BACKUP_RETRY_DELAY in repo$i must be one integer from 1 to 999 seconds"
   fi
   for configuredRepo in "${confFileRepos[@]}"; do
     [ "$configuredRepo" != "$REPO" ] || error "Duplicate repository location in config"
@@ -281,6 +363,7 @@ fi
 # this process's claim, while inherited child descriptors keep it held.
 successTmp=
 mountDir=
+backupErrors=
 # The state directory also protects the lock name from another user. Do not
 # follow a symlink at any directory boundary before opening the lock file.
 for stateParent in "$accountHome/.local" "$accountHome/.local/state" "$stateDir"; do
@@ -331,7 +414,12 @@ for repoIndex in "${!repos[@]}"; do
       backupOpts+=("$parentSnapshot")
     fi
 
-    restic backup "${options[@]}" "${gExcludes[@]}" "${EXCLUDES[@]}" "${gIncludes[@]}" "${INCLUDES[@]}" --tag sysbackup "${backupOpts[@]}"
+    backupArgs=("${options[@]}" "${gExcludes[@]}" "${EXCLUDES[@]}" "${gIncludes[@]}" "${INCLUDES[@]}" --tag sysbackup "${backupOpts[@]}")
+    if [ -n "${BACKUP_RETRY_DELAY:-}" ]; then
+      backup_with_retry "${backupArgs[@]}"
+    else
+      restic backup "${backupArgs[@]}"
+    fi
     restic forget "${options[@]}" --keep-within-daily 0y1m0d0h --tag sysbackup --group-by host
     restic prune "${options[@]}"
 

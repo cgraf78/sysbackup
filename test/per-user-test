@@ -18,6 +18,75 @@ GETENT
 cat >"$T/bin/restic" <<'RESTIC'
 #!/bin/bash
 [[ $HOME == "$TEST_HOME" ]] || exit 4
+if [[ -n ${TEST_SCENARIO:-} ]]; then
+  command=$1 repo= run_tag= no_cache=
+  while (($# > 1)); do
+    case $1 in
+      -r) repo=$2; shift ;;
+      --no-cache) no_cache=yes ;;
+      --tag)
+        case $2 in
+          sysbackup-run-*) run_tag=$2 ;;
+          sysbackup,sysbackup-run-*) run_tag=${2#sysbackup,} ;;
+        esac
+        shift
+        ;;
+    esac
+    shift
+  done
+  scope=remote
+  if [[ $repo == "$TEST_HOME/local" ]]; then
+    scope=local
+    [[ -z $run_tag ]] || exit 4
+  fi
+  printf '%s:%s%s\n' "$scope" "$command" "${run_tag:+:tagged}" >>"$TEST_CALLS"
+  case $command in
+    snapshots)
+      if [[ -z $run_tag ]]; then
+        echo '[]'
+        exit 0
+      fi
+      [[ $no_cache == yes && $run_tag == "$(cat "$TEST_RUN_TAG")" ]] || exit 4
+      case $TEST_SCENARIO in
+        committed) printf '[{"id":"%064d","tags":["sysbackup","%s"]}]\n' 0 "$run_tag" ;;
+        committed_on_retry)
+          if [[ -e $TEST_RUN_TAG.retried ]]; then
+            printf '[{"id":"%064d","tags":["sysbackup","%s"]}]\n' 0 "$run_tag"
+          else
+            echo '[]'
+          fi
+          ;;
+        lookup_failed) exit 1 ;;
+        lookup_warned) echo 'snapshot could not be loaded' >&2; echo '[]' ;;
+        bad_snapshot) echo '[{"id":"wrong","tags":["sysbackup","other-run"]}]' ;;
+        *) echo '[]' ;;
+      esac
+      ;;
+    backup)
+      [[ $scope == remote ]] || exit 0
+      [[ $run_tag == sysbackup-run-* ]] || exit 4
+      if [[ -e $TEST_RUN_TAG ]]; then
+        [[ $run_tag == "$(cat "$TEST_RUN_TAG")" ]] || exit 4
+        [[ $TEST_SCENARIO != retry && $TEST_SCENARIO != prune_failed ]] || exit 0
+        touch "$TEST_RUN_TAG.retried"
+      else
+        printf '%s\n' "$run_tag" >"$TEST_RUN_TAG"
+      fi
+      case $TEST_SCENARIO in
+        partial) exit 3 ;;
+        missing_exit_record) exit 1 ;;
+        source_error) echo '{"message_type":"error","during":"archival","item":"/fixture"}' >&2 ;;
+        locked) exit 11 ;;
+      esac
+      echo '{"message_type":"exit_error","code":1}' >&2
+      exit 1
+      ;;
+    prune)
+      [[ $TEST_SCENARIO != prune_failed || $scope != remote ]] || exit 1
+      ;;
+  esac
+  exit 0
+fi
 printf '%s\n' "$1" >>"$TEST_CALLS"
 if [[ $1 == snapshots ]]; then printf '[]\n'; fi
 RESTIC
@@ -97,6 +166,67 @@ bash "$T/unsafe-parent/repo/bin/sysbackup" backup >"$T/out" 2>&1
 rc=$?
 check 'writable checkout ancestor is refused' test "$rc" -ne 0
 check 'unsafe checkout ancestor never calls Restic' test ! -s "$TEST_CALLS"
+
+touch "$T/unowned-log"
+backupErrors=$T/unowned-log bash "$repoDir/bin/sysbackup" snapshots >"$T/out" 2>&1
+check 'an inherited log path is not treated as invocation-owned' test -f "$T/unowned-log"
+
+export TEST_RUN_TAG=$T/run-tag
+retryMarker=$TEST_HOME/.local/state/sysbackup/last-success
+retryConfig=$TEST_HOME/.config/sysbackup/sysbackup.conf
+localCalls='local:snapshots local:backup local:forget local:prune'
+remoteBackup='remote:snapshots remote:backup:tagged'
+probe='remote:snapshots:tagged'
+retry='remote:backup:tagged'
+retention='remote:forget remote:prune'
+
+retry_case() {
+  local scenario=$1 expectedStatus=$2 expectedCalls=$3
+  local oldStamp rc
+  printf 'old marker\n' >"$retryMarker"
+  touch -d '2 days ago' "$retryMarker"
+  oldStamp=$(stat -c %Y "$retryMarker")
+  rm -f "$TEST_RUN_TAG" "$TEST_RUN_TAG.retried"
+  : >"$TEST_CALLS"
+  TEST_SCENARIO=$scenario bash "$repoDir/bin/sysbackup" backup >"$T/out" 2>&1
+  rc=$?
+  check "$scenario returns the expected status" test "$rc" -eq "$expectedStatus"
+  check "$scenario uses the expected calls" test "$(paste -sd' ' "$TEST_CALLS")" = "$expectedCalls"
+  if [[ $expectedStatus == 0 ]]; then
+    check "$scenario publishes both repository sections" test "$(paste -sd' ' "$retryMarker")" = 'repo0 repo1'
+  else
+    check "$scenario keeps the old marker contents" test "$(cat "$retryMarker")" = 'old marker'
+    check "$scenario keeps the old marker timestamp" test "$(stat -c %Y "$retryMarker")" = "$oldStamp"
+  fi
+  check "$scenario cleans up captured stderr" test -z "$(compgen -G "${retryMarker%/*}/.backup-stderr.*")"
+}
+
+cat >"$retryConfig" <<CONF
+[global]
+INCLUDES="$T/input"
+[repo0]
+REPO="$TEST_HOME/local"
+[repo1]
+REPO="$TEST_HOME/remote"
+BACKUP_RETRY_DELAY=1
+CONF
+retry_case retry 0 "$localCalls $remoteBackup $probe $retry $retention"
+retry_case committed 0 "$localCalls $remoteBackup $probe $retention"
+retry_case committed_on_retry 0 "$localCalls $remoteBackup $probe $retry $probe $retention"
+retry_case exhausted 1 "$localCalls $remoteBackup $probe $retry $probe"
+retry_case partial 3 "$localCalls $remoteBackup"
+retry_case source_error 1 "$localCalls $remoteBackup"
+retry_case missing_exit_record 1 "$localCalls $remoteBackup"
+retry_case locked 11 "$localCalls $remoteBackup"
+retry_case lookup_failed 1 "$localCalls $remoteBackup $probe"
+retry_case lookup_warned 1 "$localCalls $remoteBackup $probe"
+retry_case bad_snapshot 1 "$localCalls $remoteBackup $probe"
+retry_case prune_failed 1 "$localCalls $remoteBackup $probe $retry $retention"
+
+for badDelay in '0' '1000' '1 2' ''; do
+  printf 'BACKUP_RETRY_DELAY=%s\n' "$badDelay" >>"$retryConfig"
+  retry_case "invalid delay [$badDelay]" 1 ''
+done
 
 printf '\nResults: %d failed\n' "$fails"
 exit "$((fails != 0))"
