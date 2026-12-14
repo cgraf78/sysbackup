@@ -48,8 +48,10 @@ if [[ -n ${TEST_SCENARIO:-} ]]; then
       fi
       [[ $no_cache == yes && $run_tag == "$(cat "$TEST_RUN_TAG")" ]] || exit 4
       case $TEST_SCENARIO in
-        committed) printf '[{"id":"%064d","tags":["sysbackup","%s"]}]\n' 0 "$run_tag" ;;
-        committed_on_retry)
+        committed | committed_with_warning | committed_with_unknown_record)
+          printf '[{"id":"%064d","tags":["sysbackup","%s"]}]\n' 0 "$run_tag"
+          ;;
+        committed_on_retry | committed_on_retry_with_warning)
           if [[ -e $TEST_RUN_TAG.retried ]]; then
             printf '[{"id":"%064d","tags":["sysbackup","%s"]}]\n' 0 "$run_tag"
           else
@@ -67,7 +69,8 @@ if [[ -n ${TEST_SCENARIO:-} ]]; then
       [[ $run_tag == sysbackup-run-* ]] || exit 4
       if [[ -e $TEST_RUN_TAG ]]; then
         [[ $run_tag == "$(cat "$TEST_RUN_TAG")" ]] || exit 4
-        [[ $TEST_SCENARIO != retry && $TEST_SCENARIO != prune_failed ]] || exit 0
+        [[ $TEST_SCENARIO != retry && $TEST_SCENARIO != retry_after_diagnostic &&
+          $TEST_SCENARIO != prune_failed ]] || exit 0
         touch "$TEST_RUN_TAG.retried"
       else
         printf '%s\n' "$run_tag" >"$TEST_RUN_TAG"
@@ -76,6 +79,18 @@ if [[ -n ${TEST_SCENARIO:-} ]]; then
         partial) exit 3 ;;
         missing_exit_record) exit 1 ;;
         source_error) echo '{"message_type":"error","during":"archival","item":"/fixture"}' >&2 ;;
+        committed_with_warning)
+          echo '/fixture/missing-source does not exist, skipping' >&2
+          ;;
+        committed_on_retry_with_warning)
+          if [[ -e $TEST_RUN_TAG.retried ]]; then
+            echo '/fixture/missing-source does not exist, skipping' >&2
+          fi
+          ;;
+        committed_with_unknown_record)
+          echo '{"message_type":"warning","message":"uncertain input coverage"}' >&2
+          ;;
+        retry_after_diagnostic) echo 'Backend upload failed' >&2 ;;
         locked) exit 11 ;;
       esac
       echo '{"message_type":"exit_error","code":1}' >&2
@@ -211,8 +226,12 @@ REPO="$TEST_HOME/remote"
 BACKUP_RETRY_DELAY=1
 CONF
 retry_case retry 0 "$localCalls $remoteBackup $probe $retry $retention"
+retry_case retry_after_diagnostic 0 "$localCalls $remoteBackup $probe $retry $retention"
 retry_case committed 0 "$localCalls $remoteBackup $probe $retention"
 retry_case committed_on_retry 0 "$localCalls $remoteBackup $probe $retry $probe $retention"
+retry_case committed_with_warning 1 "$localCalls $remoteBackup $probe"
+retry_case committed_on_retry_with_warning 1 "$localCalls $remoteBackup $probe $retry $probe"
+retry_case committed_with_unknown_record 1 "$localCalls $remoteBackup $probe"
 retry_case exhausted 1 "$localCalls $remoteBackup $probe $retry $probe"
 retry_case partial 3 "$localCalls $remoteBackup"
 retry_case source_error 1 "$localCalls $remoteBackup"
