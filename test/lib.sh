@@ -13,6 +13,8 @@
 # when that string equals $FAIL, sleeps $SLEEP seconds in `backup`, and logs
 # each backup's --parent values as "<repo>:<ids>" in $PARENTS. `snapshots`
 # returns the JSON in $SNAPSHOTS_<repo>, or an empty list by default.
+# LOCK_BEFORE_UNLOCK lists command/repository pairs blocked by stale locks.
+# LOCK_ALWAYS models a live lock that a successful unlock leaves in place.
 
 set -u
 
@@ -91,9 +93,23 @@ while [ $# -gt 0 ]; do
   [ "$1" = -r ] && repo=$2
   [ "$1" = --parent ] && parents="$parents${parents:+,}$2"
   [ "$1" = --host ] && snapshotHost=$2
+  case "$1" in
+    --remove-all | --remove-all=* | --no-lock | --no-lock=*) exit 4 ;;
+  esac
   shift
 done
 echo "$sub:$repo" >>"$CALLS"
+if [ "$sub:$repo" = "${LOCK_ALWAYS:-}" ]; then
+  exit 11
+fi
+case ",${LOCK_BEFORE_UNLOCK:-}," in
+  *",$sub:$repo,"*)
+    grep -Fxq -- "$repo" "$UNLOCKS" || exit 11
+    ;;
+esac
+if [ "$sub" = unlock ] && [ "$sub:$repo" != "${FAIL:-}" ]; then
+  printf '%s\n' "$repo" >>"$UNLOCKS"
+fi
 if [ "$sub" = snapshots ]; then
   if [ -n "${EXPECT_SNAPSHOT_HOST:-}" ] && [ "$snapshotHost" != "$EXPECT_SNAPSHOT_HOST" ]; then
     echo "Snapshot lookup used an unexpected host" >&2
@@ -110,7 +126,7 @@ fi
 exit 0
 EOF
 chmod 755 "$fakeBin/restic"
-export PATH="$fakeBin:$PATH" CALLS="$T/calls" PARENTS="$T/parents" ARGS="$T/args"
+export PATH="$fakeBin:$PATH" CALLS="$T/calls" PARENTS="$T/parents" ARGS="$T/args" UNLOCKS="$T/unlocks"
 
 # An exported restic function or a BASH_ENV startup file would run before
 # PATH lookup in every sysbackup child shell, so drop both.
@@ -140,6 +156,7 @@ reset() {
   : >"$CALLS"
   : >"$PARENTS"
   : >"$ARGS"
+  : >"$UNLOCKS"
   two_repos
 }
 
