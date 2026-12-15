@@ -31,7 +31,7 @@ stamped_at_finish() { [ "$stamp" -ge $((start + 2)) ] && [ "$stamp" -le "$end" ]
 dir_mode_kept() { has_marker && [ "$(stat -c %a "$stateDir")" = 700 ]; }
 
 reset
-run "" backup
+run "" backup --recover-stale-locks
 rc=$?
 check "success exits 0" [ $rc = 0 ]
 check "success writes the marker" has_marker
@@ -40,6 +40,65 @@ check "marker is readable while state stays private" modes
 check "no temporary marker files left" no_temp_files
 check "success runs every step on every repo" \
   [ "$(calls)" = "snapshots:r0 backup:r0 forget:r0 prune:r0 snapshots:r1 backup:r1 forget:r1 prune:r1 " ]
+
+reset
+LOCK_BEFORE_UNLOCK=forget:r0 run "" backup
+rc=$?
+check "backup without opt-in leaves locks alone" test "$rc:$(calls)" = "11:snapshots:r0 backup:r0 forget:r0 "
+check "a default run blocked by a lock leaves no marker" no_marker
+
+for step in snapshots backup forget prune; do
+  reset
+  LOCK_BEFORE_UNLOCK="$step:r0" run "" backup --recover-stale-locks
+  rc=$?
+  expected="snapshots:r0 backup:r0 forget:r0 prune:r0 snapshots:r1 backup:r1 forget:r1 prune:r1 "
+  expected=${expected/"$step:r0 "/"$step:r0 unlock:r0 $step:r0 "}
+  check "stale lock during $step retries that step only" test "$rc:$(calls)" = "0:$expected"
+  check "recovered $step publishes the marker" lists "repo0 repo1 "
+done
+
+reset
+LOCK_BEFORE_UNLOCK=forget:r0,forget:r1 run "" backup --recover-stale-locks
+rc=$?
+check "each repository can clear its own stale locks" test \
+  "$rc:$(calls)" = "0:snapshots:r0 backup:r0 forget:r0 unlock:r0 forget:r0 prune:r0 snapshots:r1 backup:r1 forget:r1 unlock:r1 forget:r1 prune:r1 "
+check "two recovered repositories publish both sections" lists "repo0 repo1 "
+
+reset
+LOCK_BEFORE_UNLOCK=forget:r0 run unlock:r0 backup --recover-stale-locks
+rc=$?
+check "unlock failure returns the lock status without retrying" test \
+  "$rc:$(calls)" = "11:snapshots:r0 backup:r0 forget:r0 unlock:r0 "
+check "unlock failure leaves no marker" no_marker
+
+reset
+LOCK_BEFORE_UNLOCK=snapshots:r0 LOCK_ALWAYS=forget:r0 run "" backup --recover-stale-locks
+rc=$?
+check "a second blocked step cannot unlock the same repository again" test \
+  "$rc:$(calls)" = "11:snapshots:r0 unlock:r0 snapshots:r0 backup:r0 forget:r0 "
+check "a second blocked step leaves no marker" no_marker
+
+reset
+mkdir -p "$stateDir"
+printf 'previous success\n' >"$marker"
+touch -d '2 days ago' "$marker"
+old=$(stat -c '%i:%y:%s' "$marker")
+LOCK_ALWAYS=forget:r1 run "" backup --recover-stale-locks
+rc=$?
+check "a live lock gets one retry without restarting the backup" test \
+  "$rc:$(calls)" = "11:snapshots:r0 backup:r0 forget:r0 prune:r0 snapshots:r1 backup:r1 forget:r1 unlock:r1 forget:r1 "
+check "a live lock preserves marker metadata" test "$(stat -c '%i:%y:%s' "$marker")" = "$old"
+check "a live lock preserves marker contents" lists "previous success "
+
+reset
+LOCK_ALWAYS=snapshots:r0 run "" snapshots -r r0
+rc=$?
+check "manual snapshots never automatically unlock" test "$rc:$(calls)" = "11:snapshots:r0 "
+
+reset
+run "" snapshots -r r0 --recover-stale-locks
+rc=$?
+check "manual snapshots reject lock recovery before accessing the repo" test "$rc:$(calls)" = "1:"
 
 reset
 (umask 077 && run "" backup)

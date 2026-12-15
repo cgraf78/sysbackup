@@ -20,11 +20,13 @@ cat >"$T/bin/restic" <<'RESTIC'
 [[ $HOME == "$TEST_HOME" ]] || exit 4
 [[ ${TEST_EXPECT_RESTIC:-$0} == "$0" ]] || exit 4
 if [[ -n ${TEST_SCENARIO:-} ]]; then
-  command=$1 repo= run_tag= no_cache=
+  command=$1 repo= run_tag= no_cache= backend_option=
   while (($# > 1)); do
     case $1 in
       -r) repo=$2; shift ;;
+      -o) backend_option=$2; shift ;;
       --no-cache) no_cache=yes ;;
+      --remove-all | --remove-all=* | --no-lock | --no-lock=*) exit 4 ;;
       --tag)
         case $2 in
           sysbackup-run-*) run_tag=$2 ;;
@@ -35,13 +37,25 @@ if [[ -n ${TEST_SCENARIO:-} ]]; then
     esac
     shift
   done
-  scope=remote
-  if [[ $repo == "$TEST_HOME/local" ]]; then
-    scope=local
-    [[ -z $run_tag ]] || exit 4
-  fi
+  [[ -z ${TEST_BACKEND_OPTION:-} || $backend_option == "$TEST_BACKEND_OPTION" ]] || exit 4
+  case $repo in
+    "$TEST_HOME/local") scope=local; [[ -z $run_tag ]] || exit 4 ;;
+    "$TEST_HOME/remote") scope=remote ;;
+    *) exit 4 ;;
+  esac
   printf '%s:%s%s\n' "$scope" "$command" "${run_tag:+:tagged}" >>"$TEST_CALLS"
+  locked() {
+    echo '{"message_type":"exit_error","code":11}' >&2
+    exit 11
+  }
   case $command in
+    unlock)
+      [[ $scope == remote ]] || exit 4
+      touch "$TEST_RUN_TAG.unlocked"
+      # Cleanup output belongs in diagnostics, outside parsed backup streams.
+      echo 'lock cleanup output'
+      echo '{"message_type":"error","message":"fixture unlock diagnostics"}' >&2
+      ;;
     snapshots)
       if [[ -z $run_tag ]]; then
         echo '[]'
@@ -50,6 +64,13 @@ if [[ -n ${TEST_SCENARIO:-} ]]; then
       [[ $no_cache == yes && $run_tag == "$(cat "$TEST_RUN_TAG")" ]] || exit 4
       case $TEST_SCENARIO in
         committed | committed_with_warning | committed_with_unknown_record)
+          printf '[{"id":"%064d","tags":["sysbackup","%s"]}]\n' 0 "$run_tag"
+          ;;
+        reconcile_locked)
+          if [[ ! -e $TEST_RUN_TAG.unlocked ]]; then
+            echo 'unexpected lock-attempt stdout'
+            locked
+          fi
           printf '[{"id":"%064d","tags":["sysbackup","%s"]}]\n' 0 "$run_tag"
           ;;
         committed_on_retry | committed_on_retry_with_warning)
@@ -68,10 +89,20 @@ if [[ -n ${TEST_SCENARIO:-} ]]; then
     backup)
       [[ $scope == remote ]] || exit 0
       [[ $run_tag == sysbackup-run-* ]] || exit 4
+      case $TEST_SCENARIO in
+        locked) locked ;;
+        lock_then_transport) [[ -e $TEST_RUN_TAG.unlocked ]] || locked ;;
+        transport_retry_locked)
+          if [[ -e $TEST_RUN_TAG && ! -e $TEST_RUN_TAG.unlocked ]]; then
+            locked
+          fi
+          ;;
+      esac
       if [[ -e $TEST_RUN_TAG ]]; then
         [[ $run_tag == "$(cat "$TEST_RUN_TAG")" ]] || exit 4
         [[ $TEST_SCENARIO != retry && $TEST_SCENARIO != retry_after_diagnostic &&
-          $TEST_SCENARIO != prune_failed ]] || exit 0
+          $TEST_SCENARIO != prune_failed && $TEST_SCENARIO != lock_then_transport &&
+          $TEST_SCENARIO != transport_retry_locked ]] || exit 0
         touch "$TEST_RUN_TAG.retried"
       else
         printf '%s\n' "$run_tag" >"$TEST_RUN_TAG"
@@ -92,7 +123,6 @@ if [[ -n ${TEST_SCENARIO:-} ]]; then
           echo '{"message_type":"warning","message":"uncertain input coverage"}' >&2
           ;;
         retry_after_diagnostic) echo 'Backend upload failed' >&2 ;;
-        locked) exit 11 ;;
       esac
       echo '{"message_type":"exit_error","code":1}' >&2
       exit 1
@@ -224,7 +254,7 @@ retry_case() {
   printf 'old marker\n' >"$retryMarker"
   touch -d '2 days ago' "$retryMarker"
   oldStamp=$(stat -c %Y "$retryMarker")
-  rm -f "$TEST_RUN_TAG" "$TEST_RUN_TAG.retried"
+  rm -f "$TEST_RUN_TAG" "$TEST_RUN_TAG.retried" "$TEST_RUN_TAG.unlocked"
   : >"$TEST_CALLS"
   TEST_SCENARIO=$scenario bash "$repoDir/bin/sysbackup" backup "${@:4}" >"$T/out" 2>&1
   rc=$?
@@ -262,6 +292,18 @@ retry_case partial 3 "$localCalls $remoteBackup"
 retry_case source_error 1 "$localCalls $remoteBackup"
 retry_case missing_exit_record 1 "$localCalls $remoteBackup"
 retry_case locked 11 "$localCalls $remoteBackup"
+retry_case locked 11 "$localCalls $remoteBackup remote:unlock $retry" --recover-stale-locks
+cat >"$TEST_HOME/.config/sysbackup/sysbackup.env" <<'OPTIONS'
+if [[ -n ${TEST_BACKEND_OPTION:-} ]]; then
+  gOptions=(-o "$TEST_BACKEND_OPTION")
+fi
+OPTIONS
+TEST_BACKEND_OPTION='fixture.backend=opaque value' TEST_EXPECT_RESTIC=$alternateRestic \
+  retry_case lock_then_transport 0 "$localCalls $remoteBackup remote:unlock $retry $probe $retry $retention" \
+  --restic "$alternateRestic" --recover-stale-locks
+retry_case reconcile_locked 0 "$localCalls $remoteBackup $probe remote:unlock $probe $retention" --recover-stale-locks
+retry_case transport_retry_locked 0 "$localCalls $remoteBackup $probe $retry remote:unlock $retry $retention" \
+  --recover-stale-locks
 retry_case lookup_failed 1 "$localCalls $remoteBackup $probe"
 retry_case lookup_warned 1 "$localCalls $remoteBackup $probe"
 retry_case bad_snapshot 1 "$localCalls $remoteBackup $probe"

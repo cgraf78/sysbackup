@@ -65,8 +65,19 @@ the command fails.
 
 A backup applies Restic retention with
 `forget --keep-within-daily 0y1m0d0h --tag sysbackup --group-by host`, then
-prunes. Review that policy before scheduling it, and never run `unlock` while
-a Restic operation is active. Configure scheduling and logging separately.
+prunes. Review that policy before scheduling it, and check for active Restic
+operations before a manual unlock. Configure scheduling and logging separately.
+
+Use `sysbackup backup --recover-stale-locks` to opt into automatic cleanup
+for repositories dedicated to one backup account on one host. Use a consistent
+hostname and PID namespace across all Restic processes that access those
+repositories so Restic's PID check refers to the same process population.
+If a backup step returns lock exit code 11, `sysbackup` runs Restic's
+stale-only `unlock` once for that repository and retries the blocked step once.
+A remaining lock or cleanup failure prevents a successful backup.
+
+Use `sysbackup snapshots` to inspect a configured repository with its usual
+credentials and backend options. A snapshot listing can still acquire a lock.
 
 For a remote repository prone to transient failures, set
 `BACKUP_RETRY_DELAY=60` in its repository section. This opts in to one retry

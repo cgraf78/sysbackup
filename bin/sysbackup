@@ -46,6 +46,7 @@ print_usage() {
   echo "    -h            Displays this help"
   echo "    -r <repo>     Uses the specified repo"
   echo "    --restic <absolute-path>  Uses the specified Restic executable"
+  echo "    --recover-stale-locks     Enables stale-lock recovery for backup"
   echo ""
   echo "Examples:"
   echo "    $0 backup"
@@ -140,19 +141,54 @@ newest_parent() {
   printf '%s\n' "$newestId"
 }
 
+# Run in the parent shell so the repository shares one recovery allowance
+# across snapshot lookup, backup, retry reconciliation, and retention.
+run_backup_step() {
+  local status=0
+  "$@" || status=$?
+  if ((status != 11 || ! recoverStaleLocks || unlockAttempted)); then
+    return "$status"
+  fi
+
+  unlockAttempted=1
+  # Exit 11 means Restic could not acquire the lock. Let Restic determine
+  # which locks are stale, then require the operation to acquire its own
+  # lock normally on retry. Cleanup output must stay outside captured JSON.
+  echo "Restic repository is locked. Attempting stale-lock cleanup." >&2
+  "$resticBin" unlock "${options[@]}" >&2 || {
+    echo "Restic stale-lock cleanup failed (exit $?)" >&2
+    return "$status"
+  }
+  "$@"
+}
+
+# Capture only the current attempt. Reconciliation reads both JSON and
+# diagnostics, so a recovered lock cannot contaminate a later attempt.
+read_backup_snapshots() {
+  if [ -n "$backupErrors" ]; then
+    snapshotJson=$("$resticBin" snapshots "$@" 2>"$backupErrors")
+  else
+    snapshotJson=$("$resticBin" snapshots "$@")
+  fi
+}
+
+write_logged_backup() {
+  "$resticBin" backup "$@" 2>"$backupErrors"
+}
+
 # Retry one fatal backup failure on an opted-in repository. Restic exit 1
 # includes exhausted transport retries as well as other fatal errors. Check
 # the per-run tag before writing again, since the server may have saved the
 # snapshot even when Restic failed to receive its response.
 backup_with_retry() {
-  local runId runTag status attempt=1 snapshots count diagnostics
+  local runId runTag status attempt=1 snapshotJson count diagnostics
   read -r runId </proc/sys/kernel/random/uuid || error "Cannot generate backup run ID"
   runTag="sysbackup-run-$runId"
   backupErrors=$(mktemp "$stateDir/.backup-stderr.XXXXXX") || error "Cannot create backup log"
 
   while true; do
     status=0
-    "$resticBin" backup --json --quiet --tag "$runTag" "$@" 2>"$backupErrors" || status=$?
+    run_backup_step write_logged_backup --json --quiet --tag "$runTag" "$@" || status=$?
     cat -- "$backupErrors" >&2 || error "Cannot read backup log"
     [ "$status" -ne 0 ] || break
     [ "$status" -eq 1 ] || return "$status"
@@ -180,8 +216,8 @@ backup_with_retry() {
     # Some Restic versions can omit unreadable snapshots while still exiting
     # zero. Require an uncached listing with no diagnostics before deciding.
     status=0
-    snapshots=$("$resticBin" snapshots "${options[@]}" --no-cache --json \
-      --tag "sysbackup,$runTag" 2>"$backupErrors") || status=$?
+    run_backup_step read_backup_snapshots "${options[@]}" --no-cache --json \
+      --tag "sysbackup,$runTag" || status=$?
     if [ -s "$backupErrors" ]; then
       cat -- "$backupErrors" >&2
       error "Could not verify the failed backup's snapshot"
@@ -192,7 +228,7 @@ backup_with_retry() {
         (.id | type == "string" and test("^[a-f0-9]{64}$")) and
         (.tags | type == "array" and index("sysbackup") != null and index($tag) != null)
       )) then .[0] | length else error("invalid backup snapshot data") end
-    ' <<<"$snapshots") || error "Invalid backup snapshot data"
+    ' <<<"$snapshotJson") || error "Invalid backup snapshot data"
     case $count in
       1)
         [ "$diagnostics" = exit-only ] || error "Could not confirm completeness of the saved backup snapshot"
@@ -310,6 +346,7 @@ fi
 
 # Parse options
 resticBin=restic
+recoverStaleLocks=0
 while [ $# -gt 0 ]; do
   case "$1" in
     -r)
@@ -328,13 +365,18 @@ while [ $# -gt 0 ]; do
       fi
       shift 2
       ;;
+    --recover-stale-locks)
+      [ "$command" = backup ] || error "--recover-stale-locks requires the backup command"
+      recoverStaleLocks=1
+      shift
+      ;;
     *)
       print_usage
       error "Unknown option"
       ;;
   esac
 done
-readonly resticBin
+readonly resticBin recoverStaleLocks
 
 # Validate params
 if [ "$command" = mount ]; then
@@ -444,6 +486,7 @@ for repoIndex in "${!repos[@]}"; do
 
   # Perform backup
   if [ "$command" = backup ]; then
+    unlockAttempted=0
     echo "Backing up repository $((repoIndex + 1))/${#repos[@]}..."
     [ -n "$EXCLUDES" ] && EXCLUDES=("${EXCLUDES[@]/#/--exclude=}")
 
@@ -458,7 +501,7 @@ for repoIndex in "${!repos[@]}"; do
       IFS= read -r backupHost </proc/sys/kernel/hostname || error "Cannot read backup hostname"
     fi
     [ -n "$backupHost" ] || error "Missing backup hostname"
-    snapshotJson=$("$resticBin" snapshots "${options[@]}" --json --latest 1 --tag sysbackup --host "$backupHost") ||
+    run_backup_step read_backup_snapshots "${options[@]}" --json --latest 1 --tag sysbackup --host "$backupHost" ||
       error "Snapshot lookup failed"
     parentSnapshot=$(newest_parent <<<"$snapshotJson") || error "Invalid parent snapshot data"
     if [ -n "$parentSnapshot" ]; then
@@ -470,10 +513,10 @@ for repoIndex in "${!repos[@]}"; do
     if [ -n "${BACKUP_RETRY_DELAY:-}" ]; then
       backup_with_retry "${backupArgs[@]}"
     else
-      "$resticBin" backup "${backupArgs[@]}"
+      run_backup_step "$resticBin" backup "${backupArgs[@]}"
     fi
-    "$resticBin" forget "${options[@]}" --keep-within-daily 0y1m0d0h --tag sysbackup --group-by host
-    "$resticBin" prune "${options[@]}"
+    run_backup_step "$resticBin" forget "${options[@]}" --keep-within-daily 0y1m0d0h --tag sysbackup --group-by host
+    run_backup_step "$resticBin" prune "${options[@]}"
 
     # Perform init
   elif [ "$command" = init ]; then
